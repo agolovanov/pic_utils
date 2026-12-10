@@ -1,10 +1,150 @@
-"""Standalone on-axis Ez diagnostic for boosted-frame FBPIC simulations."""
+"""Lightweight diagnostics for FBPIC simulations."""
 
+import csv
+import operator
 import os
+import socket
+import warnings
+from datetime import UTC, datetime
+from pathlib import Path
 
 import h5py
 import numpy as np
 from scipy.constants import c
+
+
+class MemoryDiagnostic:
+    """Write rank-local memory counters and macroparticle counts to CSV.
+
+    Parameters
+    ----------
+    sim : fbpic.main.Simulation
+        Simulation whose ``time``, ``comm.rank``, and ``ptcl`` are sampled.
+    species : dict, optional
+        Mapping of readable names to species objects. All species in
+        ``sim.ptcl`` are counted; unnamed species use ``species_<index>``.
+        Configure the diagnostic after adding the simulation's species.
+    period : int, optional
+        Iteration interval, including iteration zero. Default is 20.
+    write_dir : str or pathlib.Path, optional
+        Output directory. Initialization overwrites ``memory_rank<rank>.csv``.
+
+    Notes
+    -----
+    Memory values are in bytes. RSS is the process's resident memory on Linux.
+    GPU free/total memory describes the device available to the CUDA context;
+    CuPy live/reserved memory covers the default CuPy memory pool.
+    Values are sampled at the diagnostic hook and may miss allocation peaks.
+
+    GPU counters are empty for CPU runs or failed GPU queries. Query failures
+    issue one warning per diagnostic instance. Each CSV row is flushed on write.
+    Simulation time is in seconds in the simulation frame.
+    Rank, hostname, process ID, and GPU ID are stored as ``# key: value`` lines
+    before the CSV header. With pandas, read the table using ``comment='#'``.
+    """
+
+    _GPU_COLUMNS = ('gpu_free_bytes', 'gpu_total_bytes', 'cupy_live_bytes', 'cupy_reserved_bytes')
+
+    def __init__(self, sim, species=None, period=20, write_dir='memory'):
+        if isinstance(period, bool):
+            raise TypeError('period must be a positive integer')
+        self.period = operator.index(period)
+        if self.period <= 0:
+            raise ValueError('period must be a positive integer')
+        self.sim = sim
+        self.rank = sim.comm.rank if sim.comm is not None else 0
+        self.hostname = socket.gethostname()
+        self.pid = os.getpid()
+        self._page_size = os.sysconf('SC_PAGE_SIZE')
+
+        names = {id(particles): name for name, particles in (species or {}).items()}
+        self._species = []
+        used_columns = set()
+        for index, particles in enumerate(sim.ptcl):
+            name = names.get(id(particles), f'species_{index}')
+            column = f'particle_count_{name}'
+            if column in used_columns:
+                raise ValueError(f'Duplicate species column: {column}')
+            used_columns.add(column)
+            self._species.append((column, particles))
+
+        self.gpu_id = ''
+        self._gpu = None
+        self._gpu_warning_issued = False
+        if sim.use_cuda:
+            try:
+                import cupy
+                from numba import cuda
+
+                context = cuda.current_context()
+                self.gpu_id = context.device.uuid
+                self._gpu = (context, cupy.cuda.Device(context.device.id), cupy.get_default_memory_pool())
+            except Exception as exc:  # noqa: BLE001 - optional monitoring must tolerate CUDA/import failures
+                self._warn_gpu(exc)
+
+        self.columns = [
+            'iteration',
+            'simulation_time_s',
+            'timestamp_utc',
+            'cpu_rss_bytes',
+            *self._GPU_COLUMNS,
+            'particle_count_total',
+            *(column for column, _ in self._species),
+        ]
+        write_dir = Path(write_dir)
+        write_dir.mkdir(parents=True, exist_ok=True)
+        self.filename = write_dir / f'memory_rank{self.rank}.csv'
+        with self.filename.open('w', newline='') as output:
+            for key, value in (
+                ('rank', self.rank),
+                ('hostname', self.hostname),
+                ('pid', self.pid),
+                ('gpu_id', self.gpu_id),
+            ):
+                output.write(f'# {key}: {value}\n')
+            csv.DictWriter(output, fieldnames=self.columns).writeheader()
+
+    def _warn_gpu(self, exc):
+        if not self._gpu_warning_issued:
+            self._gpu_warning_issued = True
+            warnings.warn(
+                f'MemoryDiagnostic rank {self.rank}: GPU memory counters unavailable: {exc}',
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+    def _gpu_counters(self):
+        if self._gpu is None:
+            return {}
+        context, device, pool = self._gpu
+        try:
+            free, total = context.get_memory_info()
+            with device:
+                live = pool.used_bytes()
+                reserved = pool.total_bytes()
+            return dict(zip(self._GPU_COLUMNS, (free, total, live, reserved)))
+        except Exception as exc:  # noqa: BLE001 - GPU monitoring must not interrupt the simulation
+            self._warn_gpu(exc)
+            return {}
+
+    def write(self, iteration):
+        """Sample on the requested iterations and immediately write one row."""
+        if iteration % self.period != 0:
+            return
+
+        with open('/proc/self/statm') as statm:
+            rss = int(statm.read().split()[1]) * self._page_size
+        row = {
+            'iteration': iteration,
+            'simulation_time_s': self.sim.time,
+            'timestamp_utc': datetime.now(UTC).isoformat(),
+            'cpu_rss_bytes': rss,
+            **self._gpu_counters(),
+            'particle_count_total': sum(particles.Ntot for particles in self.sim.ptcl),
+            **{column: particles.Ntot for column, particles in self._species},
+        }
+        with self.filename.open('a', newline='') as output:
+            csv.DictWriter(output, fieldnames=self.columns).writerow(row)
 
 
 class BackTransformedOnAxisEzDiagnostic(object):

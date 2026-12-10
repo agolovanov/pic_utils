@@ -4,9 +4,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pint
 
-from .diagnostics import BackTransformedOnAxisEzDiagnostic
+from .diagnostics import BackTransformedOnAxisEzDiagnostic, MemoryDiagnostic
 
-__all__ = ['BackTransformedOnAxisEzDiagnostic']
+__all__ = ['BackTransformedOnAxisEzDiagnostic', 'MemoryDiagnostic']
 
 if TYPE_CHECKING:
     import fbpic.main
