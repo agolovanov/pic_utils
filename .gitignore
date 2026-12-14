@@ -6,3 +6,5 @@ pic_utils/__pycache__
 .hypothesis
 .pytest_cache
 __pycache__
+notes
+ENV.md

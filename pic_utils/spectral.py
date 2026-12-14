@@ -24,15 +24,16 @@ def fft(
     inverse: bool = False,
     normalize: bool = True,
     x0=None,
+    axis: int = -1,
 ):
     """Perform 1D FFT over the data.
 
     Parameters
     ----------
     f : np.ndarray
-        data array
+        Data array. Axes other than ``axis`` are treated as batches.
     x : np.ndarray, optional
-        the x axis, should be of the same size a f
+        One-dimensional coordinate axis with length ``f.shape[axis]``.
     padding_factor: float, default: 1
         increases the size of FFT transform by a factor by zero-padding the initial array
 
@@ -44,6 +45,8 @@ def fft(
         sum |f|^2 dx = sum |f_fft|^2 dk.
     x0 : float, optional
         origin of the real-space axis for inverse transforms.
+    axis : int, default: -1
+        Array axis along which to transform. Other axes are treated as batches.
 
     Returns
     -------
@@ -54,14 +57,18 @@ def fft(
     """
     from .units import split_magnitude_units, ensure_units
 
-    if f.ndim != 1:
-        raise ValueError(f'f should be a 1D array, given dimensionality {f.ndim}')
+    if not -f.ndim <= axis < f.ndim:
+        raise ValueError(f'Invalid {axis=} for data with dimensionality {f.ndim}')
+    axis %= f.ndim
+    axis_size = f.shape[axis]
+    phase_shape = [1] * f.ndim
+    phase_shape[axis] = -1
 
     if x is not None:
         if x.ndim != 1:
             raise ValueError(f'x should be a 1-D array, given dimensionality {x.ndim}')
-        if len(x) != len(f):
-            raise ValueError(f'The length of x {len(x)} does not match the length of the data {len(f)}')
+        if len(x) != axis_size:
+            raise ValueError(f'The length of x {len(x)} does not match the length of the data axis {axis_size}')
 
     if padding_factor < 1.0:
         raise ValueError('padding_factor should be greater than or equal to 1.0')
@@ -73,23 +80,25 @@ def fft(
 
     if inverse:
         # remove padding in the inverse transform instead
-        k_size = int(round(f.shape[0] / padding_factor))
+        k_size = round(axis_size / padding_factor)
         if x is not None and x0 is not None:
             phase = x * x0
             phase = phase.m_as('') if hasattr(phase, 'm_as') else phase
-            f = f * np.exp(1j * phase)
+            f = f * np.exp(1j * phase).reshape(phase_shape)
 
-        f_fft = ensure_units(_fft.ifft(_fft.ifftshift(f)), f_units)[:k_size]
+        selection = [slice(None)] * f.ndim
+        selection[axis] = slice(k_size)
+        f_fft = ensure_units(_fft.ifft(_fft.ifftshift(f, axes=axis), axis=axis), f_units)[tuple(selection)]
     else:
-        k_size = int(round(padding_factor * f.shape[0]))
-        f_fft = ensure_units(_fft.fftshift(_fft.fft(f, k_size)), f_units)
+        k_size = round(padding_factor * axis_size)
+        f_fft = ensure_units(_fft.fftshift(_fft.fft(f, k_size, axis=axis), axes=axis), f_units)
 
     # Apply normalization whenever the coordinate axis is provided.
     if normalize and x is not None:
         dx = x[1] - x[0]
 
         if inverse:
-            norm_factor = f.shape[0] * dx / np.sqrt(2 * np.pi)
+            norm_factor = axis_size * dx / np.sqrt(2 * np.pi)
         else:
             norm_factor = dx / np.sqrt(2 * np.pi)
 
@@ -105,7 +114,7 @@ def fft(
             k = fftfreq(x, k_size)
             phase = k * x[0]
             phase = phase.m_as('') if hasattr(phase, 'm_as') else phase
-            f_fft = f_fft * np.exp(-1j * phase)
+            f_fft = f_fft * np.exp(-1j * phase).reshape(phase_shape)
 
         return k, f_fft
     else:

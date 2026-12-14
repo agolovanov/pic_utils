@@ -602,6 +602,362 @@ class OpenPMDWrapper:
         else:
             return result
 
+    def calculate_mode_spectral_energy_density(
+        self,
+        iteration: int,
+        mode: int | typing.Literal['all'] = 'all',
+        *,
+        fields: typing.Sequence[str] | typing.Literal['all'] = 'all',
+        padding_factor: float = 1.0,
+        density: typing.Literal['radial', 'angular_average', 'radial_integral'] = 'angular_average',
+        grid: GridOption = False,
+        only_positive_r: bool = False,
+    ):
+        """
+        Calculate the mixed axial-wavenumber/radial spectral EM energy density.
+
+        Parameters
+        ----------
+        iteration : int
+            Iteration number to read.
+        mode : int | {'all'}, optional
+            Complete stored angular mode. ``'all'`` sums the independent
+            contributions of all modes available for the selected records.
+            Defaults to ``'all'``.
+        fields : sequence of str | {'all'}, optional
+            Components whose energies are included, selected from ``'Er'``,
+            ``'Et'``, ``'Ez'``, ``'Br'``, ``'Bt'`` and ``'Bz'``. For example,
+            ``['Er', 'Et', 'Br', 'Bt']`` gives transverse energy.
+            Defaults to ``'all'``, including all six components.
+        padding_factor : float, optional
+            Zero-pad the axial FFT to ``round(padding_factor * Nz)`` samples.
+            Must be finite and at least 1. Defaults to 1.0, without padding.
+        density : {'radial', 'angular_average', 'radial_integral'}, optional
+            ``'angular_average'`` returns the azimuthally averaged spectrum
+            in ``J/m``. ``'radial'`` includes ``2*pi*abs(r)`` and returns
+            energy per ``dkz dr`` in ``J``. ``'radial_integral'`` integrates
+            the annular density over positive r and returns ``dU/dkz``
+            in ``J*m``.
+            Defaults to ``'angular_average'``.
+        grid : bool | {'mesh', 'axes'}, optional
+            ``False`` returns only the spectrum. ``True`` or ``'mesh'``
+            includes coordinate meshes; ``'axes'`` includes 1D axes.
+            For ``density='radial_integral'``, any enabled grid returns
+            the 1D kz axis.
+            Defaults to ``False``.
+        only_positive_r : bool, optional
+            Return only the non-negative radial half when ``True``.
+            Defaults to ``False``, mirroring the result for symmetric plots.
+            Ignored for ``density='radial_integral'``, which always
+            integrates the physical positive-r half once.
+
+        Returns
+        -------
+        pint.Quantity | tuple
+            Spectrum with shape ``(Nr, Nkz)`` on ``kz >= 0``. With
+            ``grid='axes'``, returns ``(kz, r, spectrum)`` with wavenumbers
+            in radians/m and radii in micrometers. With ``grid=True`` or
+            ``'mesh'``, returns ``(kkz, rr, spectrum)`` coordinate meshes.
+            For ``density='radial_integral'``, the spectrum has shape
+            ``(Nkz,)`` and any enabled grid returns ``(kz, spectrum)``.
+
+        Raises
+        ------
+        ValueError
+            If a selection is invalid, fields are empty or duplicated,
+            padding is invalid, no common modes are available, or the axial
+            grid has fewer than two samples or is not uniform and increasing.
+
+        Notes
+        -----
+        Negative-wavenumber contributions are folded into positive bins;
+        DC and Nyquist are counted once.
+        Sum the radial spectrum over positive r with weights ``dkz*dr`` to
+        obtain energy in J.
+        ``'radial_integral'`` uses trapezoidal radial integration, as in the
+        real-space energy and power methods. Integrate the resulting 1D
+        density with cell weights ``dkz`` to obtain energy in J.
+        Padding gives a finer kz grid without changing the integrated energy
+        or adding physical spectral resolution.
+        """
+        grid = self._normalize_grid(grid)
+        if density not in ('radial', 'angular_average', 'radial_integral'):
+            raise ValueError(f'Unknown {density=}; use "radial", "angular_average" or "radial_integral"')
+        all_fields = ('Er', 'Et', 'Ez', 'Br', 'Bt', 'Bz')
+        if isinstance(fields, str) and fields == 'all':
+            fields = all_fields
+        elif (
+            isinstance(fields, str)
+            or not isinstance(fields, typing.Sequence)
+            or not fields
+            or any(not isinstance(field, str) or field not in all_fields for field in fields)
+        ):
+            raise ValueError(f'Unknown {fields=}; use "all" or a nonempty list of {all_fields}')
+        if len(set(fields)) != len(fields):
+            raise ValueError(f'Duplicate entries in {fields=}')
+
+        kz, r, spectra = self._calculate_mode_spectra(
+            iteration, mode, 'energy', fields=fields, padding_factor=padding_factor
+        )
+        return self._format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
+
+    def calculate_mode_spectral_power_density(
+        self,
+        iteration: int,
+        mode: int | typing.Literal['all'] = 'all',
+        *,
+        padding_factor: float = 1.0,
+        density: typing.Literal['radial', 'angular_average', 'radial_integral'] = 'angular_average',
+        grid: GridOption = False,
+        only_positive_r: bool = False,
+    ):
+        """
+        Calculate the axial Poynting co-spectrum on the ``(r, kz)`` grid.
+
+        Parameters
+        ----------
+        iteration : int
+            Iteration number to read.
+        mode : int | {'all'}, optional
+            Complete stored angular mode. ``'all'`` sums all modes common
+            to the electric and magnetic records. Defaults to ``'all'``.
+        padding_factor : float, optional
+            Zero-pad the axial FFT to ``round(padding_factor * Nz)`` samples.
+            Must be finite and at least 1. Defaults to 1.0, without padding.
+        density : {'radial', 'angular_average', 'radial_integral'}, optional
+            ``'angular_average'`` returns the azimuthally averaged
+            co-spectrum in ``W``. ``'radial'`` includes ``2*pi*abs(r)``
+            and returns ``W*m``. ``'radial_integral'`` integrates the annular
+            density over positive r and returns ``W*m^2``.
+            Defaults to ``'angular_average'``.
+        grid : bool | {'mesh', 'axes'}, optional
+            ``False`` returns only the co-spectrum. ``True`` or ``'mesh'``
+            includes coordinate meshes; ``'axes'`` includes 1D axes.
+            For ``density='radial_integral'``, any enabled grid returns
+            the 1D kz axis.
+            Defaults to ``False``.
+        only_positive_r : bool, optional
+            Return only the non-negative radial half when ``True``.
+            Defaults to ``False``, mirroring the result for symmetric plots.
+            Ignored for ``density='radial_integral'``, which always
+            integrates the physical positive-r half once.
+
+        Returns
+        -------
+        pint.Quantity | tuple
+            Co-spectrum with shape ``(Nr, Nkz)`` on ``kz >= 0``. With
+            ``grid='axes'``, returns ``(kz, r, spectrum)`` with wavenumbers
+            in radians/m and radii in micrometers. With ``grid=True`` or
+            ``'mesh'``, returns ``(kkz, rr, spectrum)`` coordinate meshes.
+            For ``density='radial_integral'``, the co-spectrum has shape
+            ``(Nkz,)`` and any enabled grid returns ``(kz, spectrum)``.
+
+        Notes
+        -----
+        Form ``Re(Er*conj(Bt) - Et*conj(Br))/mu0`` from axial field FFTs.
+        Its sign measures axial flow.
+
+        Mode selection, folding onto ``kz >= 0``, radial mirroring, and grid
+        returns follow :meth:`calculate_mode_spectral_energy_density`.
+        ``density='angular_average'`` returns W; ``'radial'`` includes
+        ``2*pi*abs(r)`` and returns W*m. Integrating over kz recovers the
+        z-integrated real-space Poynting density.
+        The radial integral also integrates over the transverse plane.
+        Integrating it over kz gives ``integral(P(z) dz)`` in ``W*m``.
+        """
+        grid = self._normalize_grid(grid)
+        if density not in ('radial', 'angular_average', 'radial_integral'):
+            raise ValueError(f'Unknown {density=}; use "radial", "angular_average" or "radial_integral"')
+        kz, r, spectra = self._calculate_mode_spectra(iteration, mode, 'power', padding_factor=padding_factor)
+        return self._format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
+
+    def calculate_mode_directional_spectral_energy_density(
+        self,
+        iteration: int,
+        mode: int | typing.Literal['all'] = 'all',
+        *,
+        layout: typing.Literal['signed', 'separate'] = 'signed',
+        padding_factor: float = 1.0,
+        density: typing.Literal['radial', 'angular_average', 'radial_integral'] = 'angular_average',
+        grid: GridOption = False,
+        only_positive_r: bool = False,
+    ):
+        """
+        Calculate the nonnegative axial energy split ``u+`` and ``u-``.
+
+        Parameters
+        ----------
+        iteration : int
+            Iteration number to read.
+        mode : int | {'all'}, optional
+            Complete stored angular mode. ``'all'`` sums all modes common
+            to the electric and magnetic records. Defaults to ``'all'``.
+        layout : {'signed', 'separate'}, optional
+            ``'signed'`` places ``u+`` at positive kz and ``u-`` at negative
+            kz, with their sum at zero. ``'separate'`` returns both arrays
+            on a shared nonnegative kz axis. Defaults to ``'signed'``.
+        padding_factor : float, optional
+            Zero-pad the axial FFT to ``round(padding_factor * Nz)`` samples.
+            Must be finite and at least 1. Defaults to 1.0, without padding.
+        density : {'radial', 'angular_average', 'radial_integral'}, optional
+            ``'angular_average'`` returns azimuthally averaged spectra in
+            ``J/m``. ``'radial'`` includes ``2*pi*abs(r)`` and returns
+            energy per ``dkz dr`` in ``J``. ``'radial_integral'`` integrates
+            each annular density over positive r and returns ``J*m``.
+            Defaults to ``'angular_average'``.
+        grid : bool | {'mesh', 'axes'}, optional
+            ``False`` returns only spectra. ``True`` or ``'mesh'`` includes
+            coordinate meshes; ``'axes'`` includes 1D axes.
+            For ``density='radial_integral'``, any enabled grid returns
+            the 1D kz axis.
+            Defaults to ``False``.
+        only_positive_r : bool, optional
+            Return only the non-negative radial half when ``True``.
+            Defaults to ``False``, mirroring the result for symmetric plots.
+            Ignored for ``density='radial_integral'``, which always
+            integrates the physical positive-r half once.
+
+        Returns
+        -------
+        pint.Quantity | tuple
+            For ``layout='signed'``, returns one spectrum with shape
+            ``(Nr, 2*Nkz-1)``, where ``Nkz`` counts the nonnegative, padded
+            FFT bins. For ``'separate'``, returns ``(u_plus, u_minus)``, each
+            with shape ``(Nr, Nkz)``.
+
+            With ``grid='axes'``, prepends ``(kz, r)`` to the returned
+            spectra, with wavenumbers in radians/m and radii in micrometers.
+            With ``grid=True`` or ``'mesh'``, prepends coordinate meshes
+            ``(kkz, rr)`` instead.
+
+            For ``density='radial_integral'``, removes the radial dimension,
+            giving shape ``(2*Nkz-1,)`` for ``'signed'`` or two arrays of
+            shape ``(Nkz,)`` for ``'separate'``. Any enabled grid returns
+            ``(kz, spectrum)`` or ``(kz, u_plus, u_minus)``, respectively.
+
+        Notes
+        -----
+        ``u+ + u- = u_perp`` and ``u+ - u- = Sz/c``, using the transverse
+        electric and magnetic fields. These are forward/backward energies
+        for axial vacuum waves, approximate directional energies for
+        paraxial waves, and axial flux imbalance measures for general fields.
+        No Fourier-Hankel transform or oblique-wave projection is performed.
+
+        ``layout='signed'`` places the folded ``u+`` at positive kz and
+        ``u-`` at negative kz, with their sum at zero. The sign labels the
+        energy split, not the original field Fourier harmonic. Even-length
+        transforms retain the two split contributions at opposite Nyquist
+        endpoints. Summing with ``dkz`` preserves transverse energy.
+
+        Folding, mode selection, and radial mirroring follow
+        :meth:`calculate_mode_spectral_energy_density`.
+        """
+        grid = self._normalize_grid(grid)
+        if density not in ('radial', 'angular_average', 'radial_integral'):
+            raise ValueError(f'Unknown {density=}; use "radial", "angular_average" or "radial_integral"')
+        if layout not in ('signed', 'separate'):
+            raise ValueError(f'Unknown {layout=}; use "signed" or "separate"')
+        kz, r, spectra = self._calculate_mode_spectra(iteration, mode, 'directional', padding_factor=padding_factor)
+        if layout == 'signed':
+            plus, minus = spectra
+            zero = plus[:, :1] + minus[:, :1]
+            spectra = (_np.concatenate((minus[:, :0:-1], zero, plus[:, 1:]), axis=-1),)
+            kz = _np.concatenate((-kz[:0:-1], kz))
+        return self._format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
+
+    def _calculate_mode_spectra(
+        self, iteration, mode, quantity, *, fields=('Er', 'Et', 'Br', 'Bt'), padding_factor=1.0
+    ):
+        """Calculate folded spectra on positive r before output formatting."""
+        from .spectral import fft
+        from .units import conj, real
+
+        if not _np.isfinite(padding_factor) or padding_factor < 1:
+            raise ValueError('padding_factor must be finite and greater than or equal to 1')
+        records = sorted({field[0] for field in fields})
+        if mode == 'all':
+            modes = sorted(set.intersection(*(set(self.available_cylindrical_modes(f)) for f in records)))
+            if not modes:
+                raise ValueError(f'No common modes available for fields {records}')
+            kz, r, spectra = self._calculate_mode_spectra(
+                iteration, modes[0], quantity, fields=fields, padding_factor=padding_factor
+            )
+            for current_mode in modes[1:]:
+                _, _, contribution = self._calculate_mode_spectra(
+                    iteration, current_mode, quantity, fields=fields, padding_factor=padding_factor
+                )
+                spectra = tuple(total + value for total, value in zip(spectra, contribution))
+            return kz, r, spectra
+
+        transformed = {}
+        for record, component in fields:
+            if not transformed:
+                z, r, data = self.read_cylindrical_mode(
+                    iteration, record, component, mode, grid='axes', only_positive_r=True
+                )
+                z = z.to('m')
+                if len(z) < 2:
+                    raise ValueError('Axial spectra require at least two z samples')
+                dz = z[1] - z[0]
+                if dz.magnitude <= 0 or not _np.allclose(_np.diff(z.magnitude), dz.magnitude, rtol=1e-7, atol=0):
+                    raise ValueError('Axial spectra require a uniform, increasing z grid')
+            else:
+                data = self.read_cylindrical_mode(iteration, record, component, mode, only_positive_r=True)
+            # All products use a common origin, whose phase cancels.
+            kz, transformed[record, component] = fft(data, z - z[0], axis=-1, padding_factor=padding_factor)
+
+        eps0 = self.ureg('vacuum_permittivity')
+        mu0 = self.ureg('vacuum_permeability')
+        if quantity == 'energy':
+            energy = 0
+            for (record, _), amplitude in transformed.items():
+                factor = eps0 / 2 if record == 'E' else 1 / (2 * mu0)
+                energy += factor * abs(amplitude) ** 2
+            spectra = (energy.to('J/m'),)
+        else:
+            er, et = transformed['E', 'r'], transformed['E', 't']
+            br, bt = transformed['B', 'r'], transformed['B', 't']
+            if quantity == 'power':
+                spectra = ((real(er * conj(bt) - et * conj(br)) / mu0).to('W'),)
+            else:
+                # Squared combinations avoid cancellation in a weak split.
+                plus = eps0 / 4 * (abs(er + self.c * bt) ** 2 + abs(et - self.c * br) ** 2)
+                minus = eps0 / 4 * (abs(er - self.c * bt) ** 2 + abs(et + self.c * br) ** 2)
+                spectra = (plus.to('J/m'), minus.to('J/m'))
+
+        # fft() returns shifted frequencies. Pair bins modulo nz, including
+        # the even-length Nyquist bin stored at negative k by fftfreq().
+        nz = len(kz)
+        bins = _np.arange(nz // 2 + 1)
+        positive = (bins + nz // 2) % nz
+        negative = (-bins + nz // 2) % nz
+        partner_weight = (positive != negative).astype(float)
+        mode_weight = 1.0 if mode == 0 else 0.5
+        spectra = tuple(
+            mode_weight * (spectrum[:, positive] + partner_weight * spectrum[:, negative]) for spectrum in spectra
+        )
+        kz = abs(kz[positive]).to('1/m')
+        return kz, r, spectra
+
+    def _format_mode_spectra(self, kz, r, spectra, density, grid, only_positive_r):
+        if density in ('radial', 'radial_integral'):
+            spectra = tuple((2 * _np.pi * r.to('m')[:, None] * spectrum).to_base_units() for spectrum in spectra)
+        if density == 'radial_integral':
+            spectra = tuple(_np.trapezoid(spectrum, r.to('m'), axis=0).to_base_units() for spectrum in spectra)
+            if grid:
+                return kz, *spectra
+            return spectra[0] if len(spectra) == 1 else spectra
+        if not only_positive_r:
+            mirror = _np.flatnonzero(r.magnitude > 0)[::-1]
+            r = _np.concatenate((-r[mirror], r))
+            spectra = tuple(_np.concatenate((spectrum[mirror], spectrum), axis=0) for spectrum in spectra)
+        if grid == 'mesh':
+            rr, kkz = _np.meshgrid(r, kz, indexing='ij')
+            return kkz, rr, *spectra
+        if grid == 'axes':
+            return kz, r, *spectra
+        return spectra[0] if len(spectra) == 1 else spectra
+
     def calculate_mode_radial_energy_profile(
         self,
         iteration: int,

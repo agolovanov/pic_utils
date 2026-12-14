@@ -1,11 +1,56 @@
 import numpy as np
 import pint
-
+import pytest
 from utils import assert_allclose_units
 
 from pic_utils.spectral import fft, fft2
 
 ureg = pint.get_application_registry()
+
+
+@pytest.mark.parametrize('axis', [0, 1, -1])
+@pytest.mark.parametrize('with_units', [False, True])
+def test_fft_batched_axis(axis, with_units):
+    x = 1.25 + np.arange(7) * 0.2
+    shape = [2, 3, 4]
+    shape[axis] = len(x)
+    rng = np.random.default_rng(123)
+    f = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    if with_units:
+        x = x * ureg.m
+        f = f * ureg('V/m')
+
+    k, transformed = fft(f, x, axis=axis, padding_factor=2)
+    expected_shape = shape.copy()
+    expected_shape[axis] *= 2
+    assert transformed.shape == tuple(expected_shape)
+
+    # Compare every batch with independent 1D transforms, including phases.
+    for index in np.ndindex(*(size for i, size in enumerate(shape) if i != axis % 3)):
+        selection = list(index)
+        selection.insert(axis % 3, slice(None))
+        expected_k, expected = fft(f[tuple(selection)], x, padding_factor=2)
+        assert_allclose_units(k, expected_k)
+        assert_allclose_units(transformed[tuple(selection)], expected)
+
+    dx, dk = x[1] - x[0], k[1] - k[0]
+    assert_allclose_units(np.sum(abs(f) ** 2, axis=axis) * dx, np.sum(abs(transformed) ** 2, axis=axis) * dk)
+    restored_x, restored = fft(transformed, k, axis=axis, inverse=True, padding_factor=2, x0=x[0])
+    assert_allclose_units(restored_x, x)
+    assert_allclose_units(restored, f)
+
+    raw = fft(f, axis=axis)
+    restored_raw = fft(raw, axis=axis, inverse=True)
+    assert_allclose_units(restored_raw, f)
+
+
+def test_fft_invalid_axis():
+    f = np.zeros((3, 7))
+    for axis in (-3, 2):
+        with pytest.raises(ValueError, match='axis'):
+            fft(f, axis=axis)
+    with pytest.raises(ValueError, match='length'):
+        fft(f, np.arange(3), axis=1)
 
 
 def test_fft_sine():
