@@ -31,6 +31,12 @@ Write Python using Ruff formatting with a 120-character line length and single q
 
 Keep public APIs importable without heavy side effects. Prefer NumPy/SciPy vectorized operations over ad hoc loops.
 
+### Docstrings
+
+Use NumPy-style docstrings for new or modified public functions and methods. Start with a concise summary, then use `Parameters` and `Returns` sections with dashed underlines. Document every parameter in signature order, including its type, allowed values, and default when applicable. Document return types, array shapes, units, and coordinate/tuple ordering. Put mathematical definitions, normalization conventions, and other extended explanations in a `Notes` section; add `Raises` and `Examples` when useful.
+
+Do not replace structured parameter and return documentation with prose paragraphs. Ruff checks section formatting, but does not enforce complete NumPy parameter documentation; review that explicitly.
+
 ## Testing Guidelines
 
 Update tests in `tests/` for behavioral changes. Name files `test_<module>.py` and test functions `test_<behavior>()`. Use deterministic numeric assertions and scientific tolerances, for example `numpy.testing.assert_allclose`. Don't create tests for modules which don't have tests already, unless explicitly asked.

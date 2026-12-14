@@ -23,6 +23,7 @@ def full_width_at_level(f, x, level, bounds=False, interpolate=True):
         if True, returns the tuple of two values (the upper and the lower bounds)
 
         if False, returns just the width which is the difference between these two values
+
     Returns
     -------
     float or tuple of (float, float)
@@ -109,6 +110,7 @@ def full_width_at_level_radial(f, r, level, interpolate=True):
         if True, the value will be calculated using a linear interpolation of the function
 
         if False, first elements in r corresponding to values < level are returned
+
     Returns
     -------
     float
