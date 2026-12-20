@@ -5,10 +5,10 @@ import pandas as _pd
 import pint as _pint
 from openpmd_viewer.addons import LpaDiagnostics as _Lpa
 
-from .electromagnetism import mode_energy_density, mode_poynting_vector
+from ..electromagnetism import mode_energy_density, mode_poynting_vector
 
 if typing.TYPE_CHECKING:
-    from .plasma import PlasmaUnits
+    from ..plasma import PlasmaUnits
 
 GridMode = typing.Literal['mesh', 'axes']
 GridOption = bool | GridMode
@@ -444,7 +444,7 @@ class OpenPMDWrapper:
 
             return (zz, rr, power_density) if grid else power_density
 
-        from .units import conj, real
+        from ..units import conj, real
 
         mu0 = self.ureg('vacuum_permeability')
 
@@ -869,8 +869,8 @@ class OpenPMDWrapper:
         self, iteration, mode, quantity, *, fields=('Er', 'Et', 'Br', 'Bt'), padding_factor=1.0
     ):
         """Calculate folded spectra on positive r before output formatting."""
-        from .spectral import fft
-        from .units import conj, real
+        from ..spectral import fft
+        from ..units import conj, real
 
         if not _np.isfinite(padding_factor) or padding_factor < 1:
             raise ValueError('padding_factor must be finite and greater than or equal to 1')
@@ -1228,7 +1228,7 @@ class OpenPMDWrapper:
         sort_by=None,
         max_particle_number=None,
     ):
-        from .bunch import gamma, gamma_to_energy, limit_particle_number
+        from ..bunch import gamma, gamma_to_energy, limit_particle_number
 
         specie_data_arr = []
 
