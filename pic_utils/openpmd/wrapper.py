@@ -6,6 +6,7 @@ import pint as _pint
 from openpmd_viewer.addons import LpaDiagnostics as _Lpa
 
 from ..electromagnetism import mode_energy_density, mode_poynting_vector
+from .spectral import LongitudinalSpectralFields, _format_mode_spectra, _normalize_fields
 
 if typing.TYPE_CHECKING:
     from ..plasma import PlasmaUnits
@@ -602,6 +603,48 @@ class OpenPMDWrapper:
         else:
             return result
 
+    def calculate_longitudinal_spectral_fields(
+        self,
+        iteration: int,
+        mode: int,
+        *,
+        fields: typing.Sequence[str] | typing.Literal['all'] = 'all',
+        padding_factor: float = 1.0,
+    ) -> LongitudinalSpectralFields:
+        """Calculate reusable axial field FFTs for one cylindrical mode.
+
+        Parameters
+        ----------
+        iteration : int
+            Iteration number to read.
+        mode : int
+            Non-negative angular mode number. ``'all'`` is not supported.
+        fields : sequence of str | {'all'}, optional
+            Unique, nonempty selection from Er, Et, Ez, Br, Bt, Bz.
+            Defaults to ``'all'``, preparing all six components.
+        padding_factor : float, optional
+            Finite axial zero-padding factor at least 1. Defaults to 1.0.
+
+        Returns
+        -------
+        LongitudinalSpectralFields
+            Complex transforms on positive r and full signed kz axes.
+            Reuse its calculation methods without further reads or FFTs.
+
+        Raises
+        ------
+        ValueError
+            If selections, padding, or component coordinate grids are invalid.
+
+        Examples
+        --------
+        >>> spectral = diagnostics.calculate_longitudinal_spectral_fields(iteration, mode=1)
+        >>> energy = spectral.calculate_energy_density()
+        >>> power = spectral.calculate_power_density()
+        >>> forward, backward = spectral.calculate_directional_energy_density(layout='separate')
+        """
+        return LongitudinalSpectralFields(self, iteration, mode, fields=fields, padding_factor=padding_factor)
+
     def calculate_mode_spectral_energy_density(
         self,
         iteration: int,
@@ -683,23 +726,12 @@ class OpenPMDWrapper:
         grid = self._normalize_grid(grid)
         if density not in ('radial', 'angular_average', 'radial_integral'):
             raise ValueError(f'Unknown {density=}; use "radial", "angular_average" or "radial_integral"')
-        all_fields = ('Er', 'Et', 'Ez', 'Br', 'Bt', 'Bz')
-        if isinstance(fields, str) and fields == 'all':
-            fields = all_fields
-        elif (
-            isinstance(fields, str)
-            or not isinstance(fields, typing.Sequence)
-            or not fields
-            or any(not isinstance(field, str) or field not in all_fields for field in fields)
-        ):
-            raise ValueError(f'Unknown {fields=}; use "all" or a nonempty list of {all_fields}')
-        if len(set(fields)) != len(fields):
-            raise ValueError(f'Duplicate entries in {fields=}')
+        fields = _normalize_fields(fields)
 
         kz, r, spectra = self._calculate_mode_spectra(
             iteration, mode, 'energy', fields=fields, padding_factor=padding_factor
         )
-        return self._format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
+        return _format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
 
     def calculate_mode_spectral_power_density(
         self,
@@ -769,7 +801,7 @@ class OpenPMDWrapper:
         if density not in ('radial', 'angular_average', 'radial_integral'):
             raise ValueError(f'Unknown {density=}; use "radial", "angular_average" or "radial_integral"')
         kz, r, spectra = self._calculate_mode_spectra(iteration, mode, 'power', padding_factor=padding_factor)
-        return self._format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
+        return _format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
 
     def calculate_mode_directional_spectral_energy_density(
         self,
@@ -863,15 +895,12 @@ class OpenPMDWrapper:
             zero = plus[:, :1] + minus[:, :1]
             spectra = (_np.concatenate((minus[:, :0:-1], zero, plus[:, 1:]), axis=-1),)
             kz = _np.concatenate((-kz[:0:-1], kz))
-        return self._format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
+        return _format_mode_spectra(kz, r, spectra, density, grid, only_positive_r)
 
     def _calculate_mode_spectra(
         self, iteration, mode, quantity, *, fields=('Er', 'Et', 'Br', 'Bt'), padding_factor=1.0
     ):
         """Calculate folded spectra on positive r before output formatting."""
-        from ..spectral import fft
-        from ..units import conj, real
-
         if not _np.isfinite(padding_factor) or padding_factor < 1:
             raise ValueError('padding_factor must be finite and greater than or equal to 1')
         records = sorted({field[0] for field in fields})
@@ -889,74 +918,18 @@ class OpenPMDWrapper:
                 spectra = tuple(total + value for total, value in zip(spectra, contribution))
             return kz, r, spectra
 
-        transformed = {}
-        for record, component in fields:
-            if not transformed:
-                z, r, data = self.read_cylindrical_mode(
-                    iteration, record, component, mode, grid='axes', only_positive_r=True
-                )
-                z = z.to('m')
-                if len(z) < 2:
-                    raise ValueError('Axial spectra require at least two z samples')
-                dz = z[1] - z[0]
-                if dz.magnitude <= 0 or not _np.allclose(_np.diff(z.magnitude), dz.magnitude, rtol=1e-7, atol=0):
-                    raise ValueError('Axial spectra require a uniform, increasing z grid')
-            else:
-                data = self.read_cylindrical_mode(iteration, record, component, mode, only_positive_r=True)
-            # All products use a common origin, whose phase cancels.
-            kz, transformed[record, component] = fft(data, z - z[0], axis=-1, padding_factor=padding_factor)
-
-        eps0 = self.ureg('vacuum_permittivity')
-        mu0 = self.ureg('vacuum_permeability')
-        if quantity == 'energy':
-            energy = 0
-            for (record, _), amplitude in transformed.items():
-                factor = eps0 / 2 if record == 'E' else 1 / (2 * mu0)
-                energy += factor * abs(amplitude) ** 2
-            spectra = (energy.to('J/m'),)
-        else:
-            er, et = transformed['E', 'r'], transformed['E', 't']
-            br, bt = transformed['B', 'r'], transformed['B', 't']
-            if quantity == 'power':
-                spectra = ((real(er * conj(bt) - et * conj(br)) / mu0).to('W'),)
-            else:
-                # Squared combinations avoid cancellation in a weak split.
-                plus = eps0 / 4 * (abs(er + self.c * bt) ** 2 + abs(et - self.c * br) ** 2)
-                minus = eps0 / 4 * (abs(er - self.c * bt) ** 2 + abs(et + self.c * br) ** 2)
-                spectra = (plus.to('J/m'), minus.to('J/m'))
-
-        # fft() returns shifted frequencies. Pair bins modulo nz, including
-        # the even-length Nyquist bin stored at negative k by fftfreq().
-        nz = len(kz)
-        bins = _np.arange(nz // 2 + 1)
-        positive = (bins + nz // 2) % nz
-        negative = (-bins + nz // 2) % nz
-        partner_weight = (positive != negative).astype(float)
-        mode_weight = 1.0 if mode == 0 else 0.5
-        spectra = tuple(
-            mode_weight * (spectrum[:, positive] + partner_weight * spectrum[:, negative]) for spectrum in spectra
+        prepared = self.calculate_longitudinal_spectral_fields(
+            iteration, mode, fields=fields, padding_factor=padding_factor
         )
-        kz = abs(kz[positive]).to('1/m')
-        return kz, r, spectra
-
-    def _format_mode_spectra(self, kz, r, spectra, density, grid, only_positive_r):
-        if density in ('radial', 'radial_integral'):
-            spectra = tuple((2 * _np.pi * r.to('m')[:, None] * spectrum).to_base_units() for spectrum in spectra)
-        if density == 'radial_integral':
-            spectra = tuple(_np.trapezoid(spectrum, r.to('m'), axis=0).to_base_units() for spectrum in spectra)
-            if grid:
-                return kz, *spectra
-            return spectra[0] if len(spectra) == 1 else spectra
-        if not only_positive_r:
-            mirror = _np.flatnonzero(r.magnitude > 0)[::-1]
-            r = _np.concatenate((-r[mirror], r))
-            spectra = tuple(_np.concatenate((spectrum[mirror], spectrum), axis=0) for spectrum in spectra)
-        if grid == 'mesh':
-            rr, kkz = _np.meshgrid(r, kz, indexing='ij')
-            return kkz, rr, *spectra
-        if grid == 'axes':
-            return kz, r, *spectra
-        return spectra[0] if len(spectra) == 1 else spectra
+        options = {'grid': 'axes', 'only_positive_r': True}
+        if quantity == 'energy':
+            kz, r, spectrum = prepared.calculate_energy_density(fields=fields, **options)
+            return kz, r, (spectrum,)
+        if quantity == 'power':
+            kz, r, spectrum = prepared.calculate_power_density(**options)
+            return kz, r, (spectrum,)
+        kz, r, plus, minus = prepared.calculate_directional_energy_density(layout='separate', **options)
+        return kz, r, (plus, minus)
 
     def calculate_mode_radial_energy_profile(
         self,
